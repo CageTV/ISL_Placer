@@ -1,0 +1,7 @@
+<fomod>
+  <Name>ISL Placer</Name>
+  <Author>CageTV</Author>
+  <Version>0.4.2</Version>
+  <Website>https://github.com/CageTV/ISL_Placer</Website>
+  <Description>In-game light editor and Light Placer json writer for Inverse Square Lighting.</Description>
+</fomod>

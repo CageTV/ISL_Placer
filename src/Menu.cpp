@@ -50,6 +50,25 @@ namespace Menu
 			char  global[96]{};
 		} cond;
 
+		char fileName[96] = "ISLPlacer_Patches";  // the file in Data/LightPlacer/ISLPlacer the Save buttons write into
+
+		void DrawFile()
+		{
+			InputText("File name", fileName, sizeof(fileName));
+			Tip("The json file in Data/LightPlacer/ISLPlacer that the Save buttons write into. Type a new name to create a new file. Applies to 'Add a light' too.");
+			if (BeginCombo("Existing files", "(choose)")) {
+				for (const auto& n : Editor::OwnFiles()) {
+					if (Selectable(n.c_str(), n == fileName)) {
+						std::snprintf(fileName, sizeof(fileName), "%s", n.c_str());
+					}
+				}
+				EndCombo();
+			}
+			const auto      path = Editor::PatchPath(fileName);
+			std::error_code ec;
+			TextDisabled("%s %s", std::filesystem::exists(path, ec) ? "Adds to" : "Creates", path.c_str());
+		}
+
 		void DrawConditions()
 		{
 			Combo("When is it lit", &cond.when, "Always on\0Outdoors only\0Indoors only\0At night\0Outdoors, at night\0");
@@ -69,6 +88,7 @@ namespace Menu
 			o.nightFrom = cond.from;
 			o.nightTo = cond.to;
 			o.global = cond.global;
+			o.file = fileName;
 			return o;
 		}
 
@@ -79,17 +99,27 @@ namespace Menu
 			if (Button("Pick the light I am looking at")) {
 				Editor::RequestPick();
 			}
+			Tip("Searches within 2500 units for the light closest to where the camera points. Works on any object whose model carries a light: Light Placer lights, ISL Helper converted lights and placed vanilla lights.");
 			SameLine();
 			if (Button("Pick the object I am looking at (even without a light)")) {
 				Editor::RequestPickAny();
 			}
 			Tip("For adding a light to an object that has none. Picks the object whose origin is closest to where the camera points.");
-			Tip("Searches within 2500 units for the light closest to where the camera points. Works on any object whose model carries a light: Light Placer lights, ISL Helper converted lights and placed vanilla lights.");
 			SameLine();
 			if (Button("Scan Light Placer files")) {
 				Editor::RescanJson();
 			}
 			Tip("Reads Data/LightPlacer/**/*.json so the list below can show which files define the picked object. Press it again after changing files.");
+			if (Button("Pick the object selected in the console")) {
+				Editor::RequestPickConsole();
+			}
+			Tip("Open the console and click an object (or use prid), then press this. The last selection is remembered after the console closes.");
+			SameLine();
+			bool follow = Editor::FollowConsole();
+			if (Checkbox("Follow console clicks", &follow)) {
+				Editor::SetFollowConsole(follow);
+			}
+			Tip("Every object you click in the console is picked by itself.");
 			Checkbox("Edits also change all loaded copies of this object", &applyAll);
 			Tip("Within 6000 units of you. Useful to see a change on every lantern of a street at once.");
 
@@ -154,16 +184,17 @@ namespace Menu
 			}
 
 			SeparatorText("Write it as Light Placer json");
+			DrawFile();
 			DrawConditions();
-			if (Button("Save to ISLPlacer_Patches.json")) {
+			if (Button("Save to this file")) {
 				Editor::SaveOptions o;
 				o = ConditionOptions();
 				Editor::SavePatch(o);
 			}
-			Tip("Writes all the lights shown above, with the values in the sliders, as one entry for this object's model in Data/LightPlacer/ISLPlacer/ISLPlacer_Patches.json. Light Placer reads it at the next game start. ISL Helper leaves lights alone that a Light Placer file names.");
+			Tip("Writes all the lights shown above, with the values in the sliders, as one entry for this object's model into the file named above. Light Placer reads it at the next game start. ISL Helper leaves lights alone that a Light Placer file names.");
 			SameLine();
-			if (Button("Remove my entry for this model")) {
-				Editor::RemovePatch();
+			if (Button("Remove this model from the file")) {
+				Editor::RemovePatch(fileName);
 			}
 
 			SeparatorText("Add a light to this object");
@@ -174,7 +205,7 @@ namespace Menu
 			}
 			if (Button("Add a light")) {
 				Pending p;
-				std::snprintf(p.buf, sizeof(p.buf), "%s", "LOS_Candle");
+				std::snprintf(p.buf, sizeof(p.buf), "%s", Editor::kLightSteady);
 				p.l.ligh = p.buf;
 				Editor::LightDefaults(p.l.ligh, p.l);
 				added.push_back(p);
@@ -184,10 +215,16 @@ namespace Menu
 				auto& p = added[i];
 				PushID(static_cast<int>(1000 + i));
 				Separator();
+				int type = p.l.ligh == Editor::kLightSteady ? 0 : p.l.ligh == Editor::kLightFlicker ? 1 : p.l.ligh == Editor::kLightPulse ? 2 : 3;
+				if (Combo("Light type", &type, "Steady\0Flickering\0Pulsing\0Another record\0") && type < 3) {
+					p.l.ligh = type == 0 ? Editor::kLightSteady : type == 1 ? Editor::kLightFlicker : Editor::kLightPulse;
+					std::snprintf(p.buf, sizeof(p.buf), "%s", p.l.ligh.c_str());
+				}
+				Tip("Steady, flickering and pulsing are ISL Placer's own records (ISLPlacer.esp).");
 				if (InputText("Light record (EditorID)", p.buf, sizeof(p.buf))) {
 					p.l.ligh = p.buf;
 				}
-				Tip("The LIGH record the light is based on. It gives the default look; the values below replace it. Use one that exists in your load order, e.g. LOS_Candle.");
+				Tip("The LIGH record the light is based on; the values below replace its look. Change it only to use a record of another mod, which your file then needs.");
 				if (Button("Take radius, colour and fade from the record")) {
 					if (!Editor::LightDefaults(p.l.ligh, p.l)) {
 						p.l.ligh += "  (not found)";
@@ -271,7 +308,7 @@ namespace Menu
 						lights += (lights.empty() ? "" : ", ") + n;
 					}
 					BulletText("%s  #%d  (by %s)%s", x.file.c_str(), x.entry, x.by.c_str(), x.conditions ? "  [conditions]" : "");
-					if (x.file != Editor::kPatchFile) {
+					if (x.file != Editor::PatchPath(fileName)) {
 						PushID((x.file + "#" + std::to_string(x.entry)).c_str());
 						SameLine();
 						if (SmallButton("Disable this file")) {

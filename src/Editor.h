@@ -77,6 +77,10 @@ namespace Editor
 	void Tick();
 	// UI thread
 	void RequestPick();
+	// the object selected (clicked) in the console: on request, or by itself on every new selection while following
+	void RequestPickConsole();
+	void SetFollowConsole(bool a_follow);
+	bool FollowConsole();
 	TargetSnap GetTarget();
 	// applyAll: also the other loaded copies of the same base object within range. revert: put the values read at pick time back
 	void QueueEdit(const LightSnap& a_edit, bool a_applyAll);
@@ -88,18 +92,29 @@ namespace Editor
 
 	// ---- Phase 3: write Light Placer json ----
 	// Everything below takes effect after the next game start (Light Placer reads its files once).
-	constexpr auto kPatchFile = "Data/LightPlacer/ISLPlacer/ISLPlacer_Patches.json";
+	constexpr auto kPatchDir = "Data/LightPlacer/ISLPlacer/";
+	constexpr auto kPatchFile = "Data/LightPlacer/ISLPlacer/ISLPlacer_Patches.json";  // used when no file name is given
+	// The path of the file a name stands for: kPatchDir + name + ".json". Characters a file name cannot safely hold are replaced.
+	std::string PatchPath(const std::string& a_name);
+	// Names (without .json) of the files in kPatchDir
+	std::vector<std::string> OwnFiles();
 	struct SaveOptions
 	{
 		int         when{ 0 };      // 0 always, 1 outdoors only, 2 indoors only, 3 at night, 4 outdoors and at night
 		float       nightFrom{ 19.0f };
 		float       nightTo{ 7.0f };
 		std::string global;         // optional: a global variable that has to be 1 (any mod can drive one)
+		std::string file;           // name of the file in kPatchDir to write into; empty is ISLPlacer_Patches
 	};
+	// The light records of our own plugin, ISLPlacer.esp: what new lights are based on, so that no other mod is needed
+	constexpr auto kLightSteady = "ISLP_Light";
+	constexpr auto kLightFlicker = "ISLP_LightFlicker";
+	constexpr auto kLightPulse = "ISLP_LightPulse";
+
 	// A light that does not exist yet: described here, written as json, created by Light Placer at the next game start
 	struct NewLight
 	{
-		std::string   ligh;             // LIGH EditorID the light is based on
+		std::string   ligh{ kLightSteady };  // LIGH EditorID the light is based on
 		int           attachKind{ 2 };  // 1 node of the model (node), 2 point (point)
 		std::string   node;
 		float         point[3]{ 0.0f, 0.0f, 0.0f };
@@ -114,10 +129,10 @@ namespace Editor
 	bool LightDefaults(const std::string& a_edid, NewLight& a_out);
 	void SaveNewLights(const std::vector<NewLight>& a_lights, const SaveOptions& a_opt);
 	void RequestPickAny();
-	// Saves the lights of the picked object as one entry (keyed by its model) in ISLPlacer_Patches.json: the only file this part creates or replaces
+	// Saves the lights of the picked object as one entry (keyed by its model) in the chosen file of kPatchDir
 	void SavePatch(const SaveOptions& a_opt);
-	// Removes our entry for the picked object's model
-	void RemovePatch();
+	// Removes the picked object's model from the chosen file
+	void RemovePatch(const std::string& a_name);
 	// Conflict resolution: switches a whole file off by renaming it to <file>.hidden (Light Placer only reads .json); EnableFile undoes it. Both take effect at the next game load.
 	void DisableFile(const std::string& a_file);
 	void EnableFile(const std::string& a_hidden);

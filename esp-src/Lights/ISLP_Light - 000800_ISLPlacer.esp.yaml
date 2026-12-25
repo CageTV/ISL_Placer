@@ -1,0 +1,14 @@
+FormKey: 000800:ISLPlacer.esp
+EditorID: ISLP_Light
+ObjectBounds:
+  First: -16, -16, -16
+  Second: 16, 16, 16
+Time: -1
+Radius: 256
+Color: '#00FFC880'
+Flags:
+- Dynamic
+FalloffExponent: 1
+FOV: 90
+NearClip: 2.7052
+FadeValue: 1

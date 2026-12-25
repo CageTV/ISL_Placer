@@ -1,0 +1,18 @@
+FormKey: 000802:ISLPlacer.esp
+EditorID: ISLP_LightPulse
+ObjectBounds:
+  First: -16, -16, -16
+  Second: 16, 16, 16
+Time: -1
+Radius: 256
+Color: '#00FFC880'
+Flags:
+- Dynamic
+- Pulse
+FalloffExponent: 1
+FOV: 90
+NearClip: 2.7052
+FlickerPeriod: 0.5
+FlickerIntensityAmplitude: 0.3
+FlickerMovementAmplitude: 2
+FadeValue: 1

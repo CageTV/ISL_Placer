@@ -1,0 +1,32 @@
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
+  <moduleName>ISL Placer</moduleName>
+  <requiredInstallFiles>
+    <file source="core/ISLPlacer.esp" destination="ISLPlacer.esp" priority="0"/>
+  </requiredInstallFiles>
+  <installSteps order="Explicit">
+    <installStep name="Skyrim version">
+      <optionalFileGroups order="Explicit">
+        <group name="Plugin (DLL)" type="SelectExactlyOne">
+          <plugins order="Explicit">
+        <plugin name="Skyrim SE / AE 1.6.1170 and newer">
+          <description>The current build (alandtse CommonLibSSE-NG). For Skyrim SE/AE 1.6.1170 and newer, including 1.7.x.</description>
+          <files><folder source="dll-ng" destination="" priority="0"/></files>
+          <typeDescriptor><dependencyType>
+            <defaultType name="Optional"/>
+            <patterns><pattern><dependencies><gameDependency version="1.6.1170.0"/></dependencies><type name="Recommended"/></pattern></patterns>
+          </dependencyType></typeDescriptor>
+        </plugin>
+        <plugin name="Skyrim VR / 1.6.1130 and older">
+          <description>The older build (CharmedBaryon CommonLibSSE-NG): Skyrim VR, SE 1.5.97 and AE up to 1.6.1130. The VR build is untested in the headset.</description>
+          <files><folder source="dll-legacy" destination="" priority="0"/></files>
+          <typeDescriptor><dependencyType>
+            <defaultType name="Recommended"/>
+            <patterns><pattern><dependencies><gameDependency version="1.6.1170.0"/></dependencies><type name="Optional"/></pattern></patterns>
+          </dependencyType></typeDescriptor>
+        </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+</config>

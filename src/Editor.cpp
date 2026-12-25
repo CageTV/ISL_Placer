@@ -16,6 +16,10 @@ namespace Editor
 		std::unordered_map<std::string, LightSnap>   originals;  // by node name, values read at pick time
 		std::atomic<bool>                            pickRequested{ false };
 		std::atomic<bool>                            pickAny{ false };
+		std::atomic<bool>                            consolePickRequested{ false };
+		std::atomic<bool>                            followConsole{ true };
+		RE::ObjectRefHandle                          consoleSeen;  // the console's selection at the last tick (main thread only)
+		RE::ObjectRefHandle                          consoleLast;  // the last thing selected: kept after the console closes (main thread only)
 		std::string                                  status = "Look at a light (a lantern, a fire, a candle) and press the button.";
 		std::uint32_t                                serial = 0;
 
@@ -571,6 +575,87 @@ namespace Editor
 		}
 	}
 
+	std::string PatchPath(const std::string& a_name)
+	{
+		std::string n;
+		for (const char c : a_name) {
+			// plain ASCII only: the paths are handled as narrow strings, and this leaves out separators and everything Windows refuses
+			const bool ok = std::isalnum(static_cast<unsigned char>(c)) && static_cast<unsigned char>(c) < 128;
+			n += ok || std::string_view(" -_.()'").find(c) != std::string_view::npos ? c : '_';
+		}
+		const auto trim = [&n]() {
+			while (!n.empty() && (n.back() == ' ' || n.back() == '.')) {
+				n.pop_back();
+			}
+			while (!n.empty() && (n.front() == ' ' || n.front() == '.')) {
+				n.erase(n.begin());
+			}
+		};
+		trim();
+		if (n.size() >= 5 && Lower(n.substr(n.size() - 5)) == ".json") {
+			n.erase(n.size() - 5);
+			trim();
+		}
+		return n.empty() ? std::string{ kPatchFile } : kPatchDir + n + ".json";
+	}
+
+	std::vector<std::string> OwnFiles()
+	{
+		// drawn every frame: list the folder at most once a second
+		static std::chrono::steady_clock::time_point lastRead{};
+		static std::vector<std::string>              cache;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - lastRead < std::chrono::seconds(1)) {
+			return cache;
+		}
+		lastRead = now;
+		cache.clear();
+		std::error_code ec;
+		for (auto it = fs::directory_iterator(kPatchDir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+			if (it->is_regular_file(ec) && it->path().extension() == ".json") {
+				try {
+					cache.push_back(it->path().stem().string());
+				} catch (const std::system_error&) {  // a name the ANSI code page cannot hold
+				}
+			}
+		}
+		std::ranges::sort(cache);
+		return cache;
+	}
+
+	// A file that was disabled must not be written anew: it could not be re-enabled afterwards
+	static bool RefuseDisabled(const std::string& a_path)
+	{
+		std::error_code ec;
+		if (!fs::exists(fs::path(a_path + ".hidden"), ec)) {
+			return false;
+		}
+		SetPatchStatus(a_path + " is disabled: re-enable it below or use another file name.");
+		return true;
+	}
+
+	// The light record a saved light names. The game's own records are kept (their flicker is kept with them); a record of any other mod is
+	// replaced by the matching one of ISLPlacer.esp, so that the file we write does not need that mod.
+	static std::string RecordFor(const LightSnap& a_s)
+	{
+		const auto form = a_s.ligh ? RE::TESForm::LookupByID(a_s.ligh) : nullptr;
+		const auto ligh = form ? form->As<RE::TESObjectLIGH>() : nullptr;
+		if (ligh && !a_s.lighEdid.empty()) {
+			const auto        file = ligh->GetFile(0);
+			const std::string name = file ? Lower(std::string(file->GetFilename())) : std::string{};
+			for (const char* base : { "skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm", "islplacer.esp" }) {
+				if (name == base) {
+					return a_s.lighEdid;
+				}
+			}
+		}
+		const auto has = [&](std::uint32_t a_bits) { return ligh && ligh->data.flags.any(static_cast<RE::TES_LIGHT_FLAGS>(a_bits)); };
+		if (has((1u << 3) | (1u << 6))) {  // flicker, slow flicker
+			return kLightFlicker;
+		}
+		return has((1u << 7) | (1u << 8)) ? kLightPulse : kLightSteady;  // pulse, slow pulse
+	}
+
 	void SavePatch(const SaveOptions& a_opt)
 	{
 		const auto t = GetTarget();
@@ -582,15 +667,20 @@ namespace Editor
 		int  skipped = 0;
 		std::set<std::string> seen;
 		for (const auto& l : t.lights) {
-			if (l.lighEdid.empty() || l.attachKind == 0) {
+			if (l.attachKind == 0) {
 				++skipped;
 				continue;
 			}
-			if (!seen.insert(l.attach + "|" + l.lighEdid).second) {
+			const auto record = RecordFor(l);
+			if (!RE::TESForm::LookupByEditorID<RE::TESObjectLIGH>(record)) {
+				SetPatchStatus("The light record '" + record + "' is not loaded. Enable ISLPlacer.esp in your load order.");
+				return;
+			}
+			if (!seen.insert(l.attach + "|" + record).second) {
 				continue;  // two entries lit the same node: one is enough in the new file
 			}
 			json data;
-			data["light"] = l.lighEdid;
+			data["light"] = record;
 			data["color"] = json::array({ Round(l.color[0], 3), Round(l.color[1], 3), Round(l.color[2], 3) });
 			data["radius"] = Round(l.radius, 1);
 			data["size"] = Round(l.size, 3);
@@ -617,15 +707,19 @@ namespace Editor
 			lights.push_back(std::move(entry));
 		}
 		if (lights.empty()) {
-			SetPatchStatus(std::format("Nothing saved: none of the {} light node(s) could be described (no LIGH record or unknown attach point).", t.lights.size()));
+			SetPatchStatus(std::format("Nothing saved: none of the {} light node(s) could be described (unknown attach point).", t.lights.size()));
 			return;
 		}
 
 		const auto  model = ModelForJson(t.model);
 		const auto  modelKey = NormModel(t.model);
+		const auto  path = PatchPath(a_opt.file);
+		if (RefuseDisabled(path)) {
+			return;
+		}
 		json        arr;
 		std::string err;
-		if (!LoadArray(kPatchFile, arr, err)) {
+		if (!LoadArray(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
@@ -642,13 +736,13 @@ namespace Editor
 		if (!replaced) {
 			arr.push_back(entry);
 		}
-		if (!SaveJson(kPatchFile, arr, err)) {
+		if (!SaveJson(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
 		RescanJson();
 		SetPatchStatus(std::format("{} {} light(s) for {} in {}{}. Restart the game for Light Placer to read it. If another file also lights this model, turn that entry off below.",
-			replaced ? "Updated" : "Saved", lights.size(), model, kPatchFile, skipped ? std::format(" ({} skipped)", skipped) : std::string{}));
+			replaced ? "Updated" : "Saved", lights.size(), model, path, skipped ? std::format(" ({} skipped)", skipped) : std::string{}));
 	}
 
 	bool LightDefaults(const std::string& a_edid, NewLight& a_out)
@@ -675,7 +769,7 @@ namespace Editor
 		json lights = json::array();
 		for (const auto& n : a_lights) {
 			if (!RE::TESForm::LookupByEditorID<RE::TESObjectLIGH>(n.ligh)) {
-				SetPatchStatus("There is no light record named '" + n.ligh + "' (it is the base of the light, e.g. LOS_Candle).");
+				SetPatchStatus("There is no light record named '" + n.ligh + "'." + (n.ligh.starts_with("ISLP_") ? " Enable ISLPlacer.esp in your load order." : ""));
 				return;
 			}
 			json data;
@@ -706,9 +800,13 @@ namespace Editor
 		}
 		const auto  model = ModelForJson(t.model);
 		const auto  modelKey = NormModel(t.model);
+		const auto  path = PatchPath(a_opt.file);
+		if (RefuseDisabled(path)) {
+			return;
+		}
 		json        arr;
 		std::string err;
-		if (!LoadArray(kPatchFile, arr, err)) {
+		if (!LoadArray(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
@@ -721,31 +819,52 @@ namespace Editor
 				break;
 			}
 		}
+		int updated = 0;
 		if (owner) {
+			// a light already saved at the same spot with the same record is replaced: saving again must not stack copies
+			const auto sameSpot = [](const json& a_a, const json& a_b) {
+				const auto part = [](const json& a_l, const char* a_key) { return a_l.is_object() && a_l.contains(a_key) ? a_l[a_key] : json{}; };
+				const auto record = [&](const json& a_l) {
+					const auto data = part(a_l, "data");
+					return part(data, "light");
+				};
+				return part(a_a, "nodes") == part(a_b, "nodes") && part(a_a, "points") == part(a_b, "points") && record(a_a) == record(a_b);
+			};
+			auto& old = (*owner)["lights"];
+			for (auto it = old.begin(); it != old.end();) {
+				if (std::ranges::any_of(lights, [&](const json& l) { return sameSpot(*it, l); })) {
+					it = old.erase(it);
+					++updated;
+				} else {
+					++it;
+				}
+			}
 			for (auto& l : lights) {
 				(*owner)["lights"].push_back(l);
 			}
 		} else {
 			arr.push_back({ { "models", json::array({ model }) }, { "lights", lights } });
 		}
-		if (!SaveJson(kPatchFile, arr, err)) {
+		if (!SaveJson(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
 		RescanJson();
-		SetPatchStatus(std::format("Saved {} new light(s) for {} in {}. Restart the game to see them.", lights.size(), model, kPatchFile));
+		SetPatchStatus(std::format("Saved {} new light(s) for {} in {}{}. Restart the game to see them.", lights.size(), model, path,
+			updated ? std::format(" (replaced {} saved at the same spot)", updated) : std::string{}));
 	}
 
-	void RemovePatch()
+	void RemovePatch(const std::string& a_name)
 	{
 		const auto t = GetTarget();
 		if (!t.valid) {
 			SetPatchStatus("Pick a light first.");
 			return;
 		}
+		const auto  path = PatchPath(a_name);
 		json        arr;
 		std::string err;
-		if (!LoadArray(kPatchFile, arr, err)) {
+		if (!LoadArray(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
@@ -761,15 +880,15 @@ namespace Editor
 			}
 		}
 		if (!removed) {
-			SetPatchStatus("ISLPlacer_Patches.json has no entry for this model.");
+			SetPatchStatus(path + " has no entry for this model.");
 			return;
 		}
-		if (!SaveJson(kPatchFile, arr, err)) {
+		if (!SaveJson(path, arr, err)) {
 			SetPatchStatus(err);
 			return;
 		}
 		RescanJson();
-		SetPatchStatus(std::format("Removed {} entry from {}. Restart the game for it to take effect.", removed, kPatchFile));
+		SetPatchStatus(std::format("Removed {} entry from {}. Restart the game for it to take effect.", removed, path));
 	}
 
 	void DisableFile(const std::string& a_file)
@@ -937,9 +1056,69 @@ namespace Editor
 		logger::info("Light editor running");
 	}
 
+	namespace
+	{
+		// Takes a reference as the target. a_miss is the status shown when there is none.
+		void SetTarget(RE::TESObjectREFR* a_ref, float a_dist, const char* a_miss)
+		{
+			std::scoped_lock l(lock);
+			originals.clear();
+			if (!a_ref) {
+				target = TargetSnap{};
+				targetHandle = {};
+				status = a_miss;
+				return;
+			}
+			targetHandle = a_ref->GetHandle();
+			target = Snapshot(a_ref, a_dist);
+			target.serial = ++serial;
+			for (const auto& s : target.lights) {
+				originals[s.node] = s;
+			}
+			status = std::format("Picked {} ({:08X}), {} light(s), {:.0f} units away.", target.baseEdid.empty() ? target.name : target.baseEdid, target.refId, target.lights.size(), a_dist);
+			logger::info("{}", status);
+		}
+
+		// Takes the object selected in the console. The same object again keeps the target, so that Revert still has the values from before the edits.
+		void PickConsole(const RE::ObjectRefHandle& a_handle)
+		{
+			const auto ref = a_handle.get();
+			if (ref && ref->Get3D()) {
+				{
+					std::scoped_lock l(lock);
+					if (target.valid && a_handle == targetHandle) {
+						return;
+					}
+				}
+				const auto  player = RE::PlayerCharacter::GetSingleton();
+				const float dist = player ? (ref->GetPosition() - player->GetPosition()).Length() : 0.0f;
+				SetTarget(ref.get(), dist, "");
+			} else {
+				SetTarget(nullptr, 0.0f, "Nothing loaded is selected in the console. Open the console, click an object, then try again.");
+			}
+		}
+	}
+
 	void Tick()
 	{
-		if (!pickRequested.exchange(false)) {
+		const auto selected = RE::Console::GetSelectedRefHandle();
+		const bool hasSelection = static_cast<bool>(selected.get());
+		const bool newSelection = hasSelection && selected != consoleSeen;
+		consoleSeen = hasSelection ? selected : RE::ObjectRefHandle{};
+		if (hasSelection) {
+			consoleLast = selected;
+		}
+
+		const bool look = pickRequested.exchange(false);
+		if (!look && consolePickRequested.exchange(false)) {
+			PickConsole(consoleLast);
+			return;
+		}
+		if (!look && newSelection && followConsole) {
+			PickConsole(selected);
+			return;
+		}
+		if (!look) {
 			// keep the snapshot of the picked object fresh
 			const auto ref = targetHandle.get();
 			if (ref) {
@@ -955,22 +1134,7 @@ namespace Editor
 		}
 		float      dist = 0.0f;
 		const auto ref = PickRef(dist, pickAny.exchange(false));
-		std::scoped_lock l(lock);
-		originals.clear();
-		if (!ref) {
-			target = TargetSnap{};
-			targetHandle = {};
-			status = "No light found in front of you (within 2500 units, about 20 degrees around the view). Look at a light and try again.";
-			return;
-		}
-		targetHandle = ref->GetHandle();
-		target = Snapshot(ref, dist);
-		target.serial = ++serial;
-		for (const auto& s : target.lights) {
-			originals[s.node] = s;
-		}
-		status = std::format("Picked {} ({:08X}), {} light(s), {:.0f} units away.", target.baseEdid.empty() ? target.name : target.baseEdid, target.refId, target.lights.size(), dist);
-		logger::info("{}", status);
+		SetTarget(ref, dist, "No light found in front of you (within 2500 units, about 20 degrees around the view). Look at a light and try again.");
 	}
 
 	void RequestPick()
@@ -983,6 +1147,21 @@ namespace Editor
 	{
 		pickAny = true;
 		pickRequested = true;
+	}
+
+	void RequestPickConsole()
+	{
+		consolePickRequested = true;
+	}
+
+	void SetFollowConsole(bool a_follow)
+	{
+		followConsole = a_follow;
+	}
+
+	bool FollowConsole()
+	{
+		return followConsole;
 	}
 
 	TargetSnap GetTarget()
